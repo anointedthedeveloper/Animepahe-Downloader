@@ -1,0 +1,65 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+*.egg-info/
+*.egg
+.eggs/
+venv/
+env/
+.venv/
+
+# Build artifacts
+build/
+dist/
+*.spec
+*.bat
+_internal/
+
+# Executables & binaries
+*.exe
+fs/
+
+# Environment & secrets
+.env
+.env.*
+
+# Sensitive / session data
+cookies_cache.json
+cookies.txt
+license_admin.html
+license_data.json
+serve_admin.py
+
+# Logs & runtime files
+*.log
+*.tmp
+downloads/
+
+# PyInstaller
+*.manifest
+
+# Browser profile data
+browser_profile/
+
+# IDE
+.vscode/
+.idea/
+*.iml
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Replit
+.replit
+replit.nix
+replit.md
+
+# Kilo agent
+.kilo/
+.agents/
+
+# Attached assets
+attached_assets/

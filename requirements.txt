@@ -1,0 +1,9 @@
+cryptography
+Pillow
+requests
+cloudscraper
+selenium
+webdriver-manager
+undetected-chromedriver
+python-vlc
+winotify
