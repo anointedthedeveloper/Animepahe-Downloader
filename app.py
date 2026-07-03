@@ -80,9 +80,9 @@ class App(tk.Tk):
 
         self._apply_ttk_style()
         self._build_layout()
-        self.after(100, self._maximize)  # maximize after window is fully drawn
-        self.after(100, lambda: set_window_icon(self, self._theme))
-        self.after(200, self._set_dark_titlebar)
+        self.after(100, self._set_dark_titlebar)
+        self.after(150, lambda: set_window_icon(self, self._theme))
+        self.after(200, self._maximize)
         threading.Thread(target=self._start_flaresolverr_and_solve, daemon=True).start()
         threading.Thread(target=self._cf_token_watchdog, daemon=True).start()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -101,9 +101,8 @@ class App(tk.Tk):
                 ctypes.byref(ctypes.c_int(1)),
                 ctypes.sizeof(ctypes.c_int)
             )
-            # Force redraw
-            self.withdraw()
-            self.deiconify()
+            # Redraw without touching window state
+            self.update_idletasks()
         except Exception:
             pass
 

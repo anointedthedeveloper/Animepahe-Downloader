@@ -7,3 +7,4 @@ webdriver-manager
 undetected-chromedriver
 python-vlc
 winotify
+tls-client

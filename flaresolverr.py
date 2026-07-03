@@ -28,6 +28,13 @@ FLARESOLVERR_EXE = next(
     (p for p in _EXE_CANDIDATES if os.path.isfile(p)), _EXE_CANDIDATES[0])
 
 _process: subprocess.Popen | None = None
+_fs_sessions: dict = {}   # domain_key → session_id  (one browser tab per domain)
+_fs_locks:    dict = {}   # domain_key → threading.Lock
+
+import threading as _threading
+
+def _domain_key(url: str) -> str:
+    return "kwik" if "kwik" in url else "animepahe"
 
 log_callback = None
 
@@ -143,6 +150,7 @@ def launch() -> bool:
 
 def shutdown():
     global _process
+    destroy_all_sessions()
     if _process is not None:
         try:
             _process.terminate()
@@ -206,6 +214,52 @@ def request_get(url: str, session_id: str = None) -> dict:
         raise e
 
 
+def _session_cmd(cmd: str, session_id: str = None) -> dict:
+    payload = {"cmd": cmd, "maxTimeout": 60000}
+    if session_id:
+        payload["session"] = session_id
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        FLARESOLVERR_URL, data=data,
+        headers={"Content-Type": "application/json"}, method="POST"
+    )
+    with urllib.request.urlopen(req, timeout=70) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def get_or_create_session(url: str = "") -> str:
+    """Return a per-domain persistent FlareSolverr session ID."""
+    key = _domain_key(url)
+    lock = _fs_locks.setdefault(key, _threading.Lock())
+    with lock:
+        if key in _fs_sessions:
+            return _fs_sessions[key]
+        try:
+            res = _session_cmd("sessions.create")
+            sid = res.get("session", "")
+            _fs_sessions[key] = sid
+            log(f"Created FlareSolverr session [{key}]: {sid}")
+            return sid
+        except Exception as e:
+            log(f"Could not create FlareSolverr session [{key}]: {e}")
+            return ""
+
+
+def destroy_session(url: str = ""):
+    key = _domain_key(url)
+    sid = _fs_sessions.pop(key, None)
+    if sid:
+        try:
+            _session_cmd("sessions.destroy", sid)
+        except Exception:
+            pass
+
+
+def destroy_all_sessions():
+    for key in list(_fs_sessions.keys()):
+        destroy_session(key)
+
+
 def get_cookies(url: str) -> dict:
     resp = request_get(url)
     if resp.get("status") != "ok":
@@ -216,8 +270,8 @@ def get_cookies(url: str) -> dict:
     return cookies
 
 
-def fetch(url: str) -> tuple:
-    resp = request_get(url)
+def fetch(url: str, session_id: str = None) -> tuple:
+    resp = request_get(url, session_id=session_id)
     if resp.get("status") != "ok":
         raise RuntimeError(f"FlareSolverr failed: {resp.get('message', 'unknown error')}")
     sol         = resp.get("solution", {})

@@ -2,10 +2,10 @@
 session.py — HTTP with smart Cloudflare bypass.
 
 Key design:
-- solve_cf_once() is called ONCE at app start via FlareSolverr
-- Cookies are stored in _cookie_cache for 2 hours
-- ALL subsequent requests use plain curl with cached cookies (fast)
-- On 403: auto re-solve once, then retry
+- solve_cf_once() uses FlareSolverr ONCE at app start to get cf_clearance
+- ALL subsequent requests use tls-client (Chrome TLS fingerprint) with cached cookies (~0.5s)
+- On 403: re-solve via FlareSolverr, retry with tls-client
+- curl is kept for non-CF URLs and downloads
 """
 
 import os, re, json, shutil, sqlite3, tempfile, subprocess, time, sys, threading
@@ -40,6 +40,12 @@ try:
     HAS_UC = True
 except ImportError:
     HAS_UC = False
+
+try:
+    import tls_client as _tls
+    HAS_TLS_CLIENT = True
+except ImportError:
+    HAS_TLS_CLIENT = False
 
 # ── cookie cache ──────────────────────────────────────────────────────────────
 
@@ -246,6 +252,58 @@ def flaresolverr_running() -> bool:
 
 _fs_lock = threading.Lock()
 
+# ── tls-client (fast Chrome-fingerprint requests) ────────────────────────────
+
+_tls_sessions: dict = {}  # cache per hostname
+
+def _is_cf_protected(url: str) -> bool:
+    from urllib.parse import urlparse
+    host = urlparse(url).hostname or ""
+    return "animepahe" in host or "pahe.win" in host or "kwik" in host
+
+def _tls_request(url: str, method: str = "GET", headers: dict = None,
+                 data: bytes = None, allow_redirects: bool = True) -> "CurlResponse":
+    """Make request using tls-client (Chrome TLS fingerprint) with cached CF cookies."""
+    from urllib.parse import urlparse
+    host = urlparse(url).hostname or url
+    if host not in _tls_sessions:
+        s = _tls.Session(client_identifier="chrome_131", random_tls_extension_order=True)
+        _tls_sessions[host] = s
+    s = _tls_sessions[host]
+
+    agent = _solved_ua or UA
+    cached = _get_cached(url)
+    _is_api = "/api?" in url or "/api/" in url
+
+    req_headers = {
+        "User-Agent": agent,
+        "Accept": "application/json, text/javascript, */*; q=0.01" if _is_api else "text/html,application/xhtml+xml,*/*;q=0.9",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Accept-Encoding": "gzip, deflate, br",
+        "Referer": f"https://{host}/",
+        "Origin": f"https://{host}",
+        "Sec-Fetch-Dest": "empty" if _is_api else "document",
+        "Sec-Fetch-Mode": "cors" if _is_api else "navigate",
+        "Sec-Fetch-Site": "same-origin",
+    }
+    if _is_api:
+        req_headers["X-Requested-With"] = "XMLHttpRequest"
+    if headers:
+        req_headers.update({k: v for k, v in headers.items() if k.lower() != "cookie"})
+
+    s.cookies.update(cached)
+
+    try:
+        if method.upper() == "POST":
+            r = s.post(url, headers=req_headers, data=data,
+                       allow_redirects=allow_redirects, timeout_seconds=60)
+        else:
+            r = s.get(url, headers=req_headers,
+                      allow_redirects=allow_redirects, timeout_seconds=60)
+        return CurlResponse(r.status_code, dict(r.headers), r.content, url)
+    except Exception as e:
+        raise RuntimeError(f"tls-client error: {e}")
+
 def solve_cf_once(url="https://animepahe.pw", log_fn=None, force=False, log=None) -> bool:
     """
     Call FlareSolverr ONCE to get cf_clearance for the given url.
@@ -289,7 +347,8 @@ def solve_cf_once(url="https://animepahe.pw", log_fn=None, force=False, log=None
         _log(f"Asking FlareSolverr to solve Cloudflare for {url} (this takes ~60-90s)…")
 
         try:
-            status, html, cookies, user_agent = _fs_mod.fetch(url)
+            session_id = _fs_mod.get_or_create_session(url) if HAS_FLARESOLVERR else None
+            status, html, cookies, user_agent = _fs_mod.fetch(url, session_id=session_id or None)
             if user_agent:
                 _solved_ua = user_agent
                 _log(f"Captured FlareSolverr UA: {user_agent[:80]}")
@@ -325,6 +384,9 @@ def _curl(url: str, method: str = "GET", headers: dict = None,
     _os.close(bod_fd)
 
     try:
+        from urllib.parse import urlparse as _urlparse
+        _host = _urlparse(url).hostname or ""
+        _is_api = "/api?" in url or "/api/" in url
         cmd = [
             _CURL, "-s", "-S",
             "--compressed",
@@ -332,13 +394,16 @@ def _curl(url: str, method: str = "GET", headers: dict = None,
             "-X", method.upper(),
             "-A", agent,
             "-H", f"Cookie: {cookie_str}",
-            "-H", "Accept: text/html,application/xhtml+xml,application/json,*/*;q=0.9",
+            "-H", "Accept: application/json, text/javascript, */*; q=0.01" if _is_api else "Accept: text/html,application/xhtml+xml,application/json,*/*;q=0.9",
             "-H", "Accept-Language: en-US,en;q=0.9",
             "-H", "Accept-Encoding: gzip, deflate",
             "-H", "Connection: keep-alive",
-            "-H", "Sec-Fetch-Dest: document",
-            "-H", "Sec-Fetch-Mode: navigate",
+            "-H", f"Origin: https://{_host}",
+            "-H", f"Referer: https://{_host}/",
+            "-H", "Sec-Fetch-Dest: empty" if _is_api else "Sec-Fetch-Dest: document",
+            "-H", "Sec-Fetch-Mode: cors" if _is_api else "Sec-Fetch-Mode: navigate",
             "-H", "Sec-Fetch-Site: same-origin",
+            "-H", "X-Requested-With: XMLHttpRequest" if _is_api else "Cache-Control: max-age=0",
             "-D", hdr_path,
             "-o", bod_path,
         ]
@@ -406,7 +471,30 @@ def request(
     if stop_flag and stop_flag():
         raise InterruptedError("Request cancelled")
 
-    # Fast path — curl with cached cookies
+    # Fast path: tls-client with Chrome fingerprint + cached CF cookies (~0.5s)
+    if HAS_TLS_CLIENT and _is_cf_protected(url) and _get_cached(url).get("cf_clearance"):
+        try:
+            resp = _tls_request(url, method, headers, data, allow_redirects)
+            if resp.status_code != 403:
+                return resp
+            log(f"tls-client got 403 on {url}, re-solving CF...")
+        except Exception as e:
+            log(f"tls-client failed: {e}, falling back")
+
+        # 403 with tls-client means cookies expired — re-solve then retry
+        if HAS_FLARESOLVERR and flaresolverr_running():
+            import urllib.parse as _up
+            _p = _up.urlparse(url)
+            solve_url = f"{_p.scheme}://{_p.netloc}/f/invalid" if "kwik" in (_p.hostname or "") else f"{_p.scheme}://{_p.netloc}"
+            if solve_cf_once(url=solve_url, log_fn=log, force=True):
+                try:
+                    resp = _tls_request(url, method, headers, data, allow_redirects)
+                    if resp.status_code != 403:
+                        return resp
+                except Exception:
+                    pass
+
+    # curl fallback (non-CF URLs, or tls-client not available)
     resp = _curl(url, method, headers, data, allow_redirects)
     if resp.status_code != 403:
         return resp
@@ -414,40 +502,23 @@ def request(
     if stop_flag and stop_flag():
         raise InterruptedError("Request cancelled")
 
-    # 403 — try to re-solve
-    if HAS_FLARESOLVERR and flaresolverr_running():
-        log(f"CF Challenge (403) detected on {url}. Solving with FlareSolverr...")
-        # FlareSolverr must visit the root domain to solve CF, not the full API endpoint
+    # FlareSolverr fallback for persistent 403
+    if HAS_FLARESOLVERR and flaresolverr_running() and _is_cf_protected(url):
+        log(f"CF 403 on {url}, solving via FlareSolverr...")
         import urllib.parse as _up
         _p = _up.urlparse(url)
-        # For kwik.cx, the challenge only triggers on /f/ paths, so keep the path
-        if "kwik" in (_p.hostname or ""):
-            solve_url = f"{_p.scheme}://{_p.netloc}/f/invalid"
-        else:
-            solve_url = f"{_p.scheme}://{_p.netloc}"
-        solved = solve_cf_once(url=solve_url, log_fn=log, force=True)
-        if solved:
-            if stop_flag and stop_flag():
-                raise InterruptedError("Request cancelled")
-            log("Bypass succeeded, retrying original request...")
-            # Add a small delay to ensure cookies are properly set
-            import time as _time
-            _time.sleep(0.5)
+        solve_url = f"{_p.scheme}://{_p.netloc}/f/invalid" if "kwik" in (_p.hostname or "") else f"{_p.scheme}://{_p.netloc}"
+        if solve_cf_once(url=solve_url, log_fn=log, force=True):
+            if HAS_TLS_CLIENT:
+                try:
+                    resp = _tls_request(url, method, headers, data, allow_redirects)
+                    if resp.status_code != 403:
+                        return resp
+                except Exception:
+                    pass
             resp = _curl(url, method, headers, data, allow_redirects)
             if resp.status_code != 403:
                 return resp
-            else:
-                # If still 403 after solving root, try solving the specific API endpoint
-                log(f"Still getting 403 after root solve. Trying to solve specific endpoint: {url}")
-                solved2 = solve_cf_once(url=url, log_fn=log, force=True)
-                if solved2:
-                    if stop_flag and stop_flag():
-                        raise InterruptedError("Request cancelled")
-                    log("Bypass succeeded on specific endpoint, retrying...")
-                    _time.sleep(0.5)
-                    resp = _curl(url, method, headers, data, allow_redirects)
-                    if resp.status_code != 403:
-                        return resp
 
     # Cloudscraper fallback
     if use_cloudscraper and HAS_CLOUDSCRAPER:
