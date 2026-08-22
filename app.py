@@ -10,7 +10,7 @@ import downloader
 import session as _sess
 import flaresolverr as _flaresolverr
 import notifications
-from license import run_license_gate, is_licensed
+from license import run_license_gate
 
 from ui.theme import (LIGHT, DARK, MIDNIGHT,
                       FONT, FONT_SM, FONT_BOLD, FONT_MONO, FONT_XL, FONT_NAV,
@@ -86,6 +86,7 @@ class App(tk.Tk):
         threading.Thread(target=self._start_flaresolverr_and_solve, daemon=True).start()
         threading.Thread(target=self._cf_token_watchdog, daemon=True).start()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
+        threading.Thread(target=self._create_desktop_shortcut, daemon=True).start()
 
     def _set_dark_titlebar(self):
         """Force Windows 11/10 dark title bar via DWM API."""
@@ -197,7 +198,8 @@ class App(tk.Tk):
             entry=self._search_entry,
             app=self,
             fetch_fn=lambda q, page=1: animepahe.search_anime(
-                q, log=lambda _: None, page=page, **self._cf_kw()),
+                q, log=lambda _: None, page=page,
+                **{k: v for k, v in self._cf_kw().items() if k != "stop_flag"}),
             on_select=self._on_search_select,
         )
 
@@ -621,6 +623,44 @@ class App(tk.Tk):
         self.destroy()
 
     # ── misc init ─────────────────────────────────────────────────────────────
+
+    def _create_desktop_shortcut(self):
+        """Create a desktop shortcut on first run (Windows only)."""
+        try:
+            import sys, os
+            desktop = os.path.join(os.path.expanduser("~"), "Desktop")
+            lnk_path = os.path.join(desktop, "AnimePahe Downloader.lnk")
+            if os.path.exists(lnk_path):
+                return  # already created
+            # Find the icon file
+            here = os.path.dirname(os.path.abspath(__file__))
+            ico = next((os.path.join(here, n) for n in ("appico.ico", "logo.ico")
+                        if os.path.isfile(os.path.join(here, n))), "")
+            # Target: frozen exe or python app.py
+            if getattr(sys, "frozen", False):
+                target = sys.executable
+                args   = ""
+            else:
+                target = sys.executable
+                args   = f'"{os.path.join(here, "app.py")}"'
+            import subprocess
+            ps = (
+                f'$ws = New-Object -ComObject WScript.Shell; '
+                f'$s = $ws.CreateShortcut("{lnk_path}"); '
+                f'$s.TargetPath = "{target}"; '
+                f'$s.Arguments = "{args}"; '
+                f'$s.WorkingDirectory = "{here}"; '
+                + (f'$s.IconLocation = "{ico}"; ' if ico else '') +
+                f'$s.Description = "AnimePahe Downloader"; '
+                f'$s.Save()'
+            )
+            subprocess.run(
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
+                capture_output=True, timeout=10,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            )
+        except Exception:
+            pass
 
     def _maximize(self):
         try:
@@ -1180,6 +1220,23 @@ class App(tk.Tk):
             lock            = threading.Lock()
             active_progress = {}
             completed_set   = set()
+            # Rate-limiter: enforce minimum gap between animepahe.pw requests
+            import time as _time
+            _rate_lock     = threading.Lock()
+            _last_req_time = [0.0]  # mutable container for closure
+            _MIN_INTERVAL  = 4.0   # seconds between consecutive API hits
+
+            def _rate_limited_extract(play_url, target_res, audio, cf_kw):
+                with _rate_lock:
+                    elapsed = _time.monotonic() - _last_req_time[0]
+                    if elapsed < _MIN_INTERVAL:
+                        _time.sleep(_MIN_INTERVAL - elapsed)
+                    pahe = animepahe.fetch_pahe_win_links(
+                        play_url, target_res, audio, **cf_kw)
+                    _time.sleep(1.5)  # brief gap before hitting kwik
+                    dl_map = kwik.extract_kwik_link(pahe["dPaheLink"])
+                    _last_req_time[0] = _time.monotonic()
+                return pahe, dl_map
 
             def worker():
                 while not q.empty() and not self._stop.is_set():
@@ -1192,9 +1249,8 @@ class App(tk.Tk):
                     self._log_info(f"[{ep_num}/{total_count}] Extracting link…")
 
                     try:
-                        pahe   = animepahe.fetch_pahe_win_links(
-                            play_url, target_res, audio, **cf_kw)
-                        dl_map = kwik.extract_kwik_link(pahe["dPaheLink"])
+                        pahe, dl_map = _rate_limited_extract(
+                            play_url, target_res, audio, cf_kw)
                     except Exception as e:
                         self._log_err(f"EP{ep_num:02d} link error: {e}")
                         with lock:

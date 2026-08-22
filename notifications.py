@@ -19,7 +19,7 @@ _ICON = os.path.join(_HERE, "appico.ico")
 # Emoji prefixes per notification type
 _PREFIX = {
     "Download Started":   "⬇ ",
-    "Download Complete":  "✅ ",
+    "Download Complete":  "☑ ",
     "Download Stopped":   "⏹ ",
     "Download Cancelled": "✕ ",
     "Download Error":     "⚠ ",

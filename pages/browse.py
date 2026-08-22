@@ -13,6 +13,38 @@ from ui.widgets import Spinner, AutoSuggest, FadeLabel
 _IMG_CACHE: dict = {}
 
 
+def _fetch_image_bytes(url: str) -> bytes:
+    """Fetch image bytes using curl with CF cookies (i.animepahe.pw is CF-protected)."""
+    import subprocess, sys, tempfile, os
+    import session as _sess
+    agent = _sess._solved_ua or _sess.UA
+    # i.animepahe.pw is CF-protected, needs animepahe cf_clearance cookie
+    cookie_str = _sess._build_cookie_str("https://animepahe.pw")
+    _curl = "curl.exe" if sys.platform == "win32" else "curl"
+    _nw = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    fd, tmp = tempfile.mkstemp(suffix=".img")
+    os.close(fd)
+    try:
+        cmd = [
+            _curl, "-s", "--max-time", "15", "--connect-timeout", "10",
+            "-L", "--max-redirs", "3",
+            "-A", agent,
+            "-H", "Referer: https://animepahe.pw/",
+            "-H", f"Cookie: {cookie_str}",
+            "-H", "Accept: image/webp,image/apng,image/*,*/*;q=0.8",
+            "-H", "Accept-Language: en-US,en;q=0.9",
+            "-o", tmp, url,
+        ]
+        subprocess.run(cmd, capture_output=True, timeout=20, creationflags=_nw)
+        raw = open(tmp, "rb").read()
+        return raw if len(raw) > 200 else b""
+    except Exception:
+        return b""
+    finally:
+        try: os.unlink(tmp)
+        except: pass
+
+
 # ── Hero slideshow data ────────────────────────────────────────────────────────
 _SLIDES = [
     {
@@ -400,42 +432,32 @@ class BrowsePage(tk.Frame):
                 self._epcount_lbl.config(text=f"{cur}  ·  ~{msg}")
 
     def _load_poster(self, url: str):
-        # Drop result if a newer fetch has already taken over
         if getattr(self, "_current_poster_url", url) != url:
             return
         try:
             from PIL import Image, ImageTk
             raw_data = _IMG_CACHE.get(url + "_raw")
             if not raw_data:
-                cf_kw = {k: v for k, v in self.app._cf_kw().items()
-                         if k != "stop_flag"}
-                resp = _sess.request("GET", url,
-                                     headers={"Referer": "https://animepahe.pw"},
-                                     **cf_kw)
-                raw_data = resp.content
+                raw_data = _fetch_image_bytes(url)
                 if not raw_data or len(raw_data) < 200:
                     raise ValueError("empty response")
                 _IMG_CACHE[url + "_raw"] = raw_data
 
             img = Image.open(io.BytesIO(raw_data))
-            self._banner_raw = img.copy()   # full-res for banner
+            self._banner_raw = img.copy()
             poster_img = img.resize((90, 126), Image.LANCZOS)
             photo = ImageTk.PhotoImage(poster_img)
             _IMG_CACHE[url] = photo
             self._poster_photo = photo
 
             def _apply(ph=photo):
-                # guard again on main thread
                 if getattr(self, "_current_poster_url", url) == url:
                     self._poster_lbl.config(
                         image=ph, text="", width=90, height=126,
                         font=FONT_SM, relief="flat")
-                    # delay banner render so canvas has its final size
                     self.after(120, self._on_banner_resize)
             self.after(0, _apply)
-        except Exception as e:
-            # Log error for debugging
-            self.app._log_info(f"Failed to load poster/banner: {e}")
+        except Exception:
             pass
 
     # ── URL card ──────────────────────────────────────────────────────────────
@@ -468,7 +490,7 @@ class BrowsePage(tk.Frame):
             app=self.app,
             fetch_fn=lambda q, page=1: animepahe.search_anime(
                 q, log=lambda _: None, page=page,
-                **self.app._cf_kw()),
+                **{k: v for k, v in self.app._cf_kw().items() if k != "stop_flag"}),
             on_select=self._on_suggest_select,
         )
 
@@ -1157,12 +1179,7 @@ class BrowsePage(tk.Frame):
             if url in _IMG_CACHE:
                 photo = _IMG_CACHE[url]
             else:
-                cf_kw = {k: v for k, v in self.app._cf_kw().items()
-                         if k != "stop_flag"}
-                resp = _sess.request("GET", url,
-                                     headers={"Referer": "https://animepahe.pw"},
-                                     **cf_kw)
-                data = resp.content
+                data = _fetch_image_bytes(url)
                 if not data:
                     raise ValueError("empty")
                 img   = Image.open(io.BytesIO(data))
@@ -1177,7 +1194,6 @@ class BrowsePage(tk.Frame):
                     lbl.image = ph
                 except Exception:
                     pass
-
             self.after(0, _apply)
         except Exception:
             pass

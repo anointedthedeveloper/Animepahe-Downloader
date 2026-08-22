@@ -91,19 +91,38 @@ def get_logo(root: tk.Tk, size: int = 48,
         photo = ImageTk.PhotoImage(img)
         _logo_cache[key] = photo
         return photo
-    except Exception:
+    except ImportError:
+        print("[WARNING] PIL not installed — logo will not display. Install: pip install Pillow")
+        return None
+    except Exception as e:
+        print(f"[WARNING] Logo generation failed: {e}")
         return None
 
 
 def set_window_icon(window: tk.Tk, theme: dict = None):
     """Set the window titlebar/taskbar icon."""
+    import os, sys
+    # Prefer .ico file — works from any launch method including taskbar
+    _here = os.path.dirname(sys.executable if getattr(sys, 'frozen', False)
+                            else os.path.abspath(__file__))
+    for ico_name in ("appico.ico", "logo.ico"):
+        ico_path = os.path.join(_here, ico_name)
+        if not os.path.isfile(ico_path):
+            ico_path = os.path.join(os.path.dirname(_here), ico_name)
+        if os.path.isfile(ico_path):
+            try:
+                window.iconbitmap(ico_path)
+                return
+            except Exception:
+                pass
+    # Fallback: generate from PIL
     try:
         from PIL import ImageTk
         img   = _generate_logo_pil(256, "#1a1033",
                                    theme.get("ACCENT", "#a78bfa") if theme else "#a78bfa",
                                    theme.get("ACCENT_HV", "#58a6ff") if theme else "#58a6ff")
         photo = ImageTk.PhotoImage(img)
-        window._icon_photo = photo          # keep reference
+        window._icon_photo = photo
         window.iconphoto(True, photo)
     except Exception:
         pass

@@ -124,7 +124,7 @@ def fetch_anime_details_full(series_id: str, log=print, **cf_kw) -> dict:
         r3 = _get(page_url, referer=PAGE_BASE, **_cf(**cf_kw))
         r3.raise_for_status()
         text = r3.text
-        _fill_result_from_scrape(result, text)
+        _fill_result_from_scrape(result, text, log)
         log(f"Details scraped from page for: {result.get('title', series_id)}")
     except Exception as e:
         log(f"Page scrape for details failed: {e}")
@@ -161,7 +161,7 @@ def _fill_result_from_meta(result: dict, meta: dict, numeric_id):
     result["score"]  = str(meta.get("score", meta.get("rating", ""))) or ""
 
 
-def _fill_result_from_scrape(result: dict, text: str):
+def _fill_result_from_scrape(result: dict, text: str, log=print):
     """Parse anime details from the HTML page source."""
     import html as _hlib
 

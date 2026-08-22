@@ -115,7 +115,7 @@ def launch() -> bool:
 
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
-    for attempt in range(1, 3):
+    for attempt in range(1, 4):
         log(f"Starting FlareSolverr (attempt {attempt})...")
         try:
             _process = subprocess.Popen(
@@ -129,7 +129,7 @@ def launch() -> bool:
             log(f"Failed to start FlareSolverr: {e}")
             return False
 
-        for _ in range(30):
+        for _ in range(60):  # wait up to 30s
             time.sleep(0.5)
             if is_running():
                 log("FlareSolverr started successfully on port 8191.")

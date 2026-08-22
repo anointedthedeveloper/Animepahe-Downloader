@@ -200,7 +200,7 @@ class AutoSuggest:
 
     def _fetch_thread(self, q: str, token: int, page: int = 1):
         try:
-            new_results = self._fetch_fn(q, page=page)[:10]
+            new_results = self._fetch_fn(q, page=page)
         except Exception:
             new_results = []
         self._entry.after(0, lambda r=new_results, t=token, p=page:
@@ -214,16 +214,12 @@ class AutoSuggest:
                 self.hide()
                 return
             self._results = results
-            # Show Load More if we got results (API returns 10 per page, so if we got 10 there might be more)
-            # Also show if we got fewer than 10 but results exist - user can try loading more
-            self._has_more = len(results) > 0
+            self._has_more = len(results) >= 8
         else:
             if results:
                 self._results = self._results + results
-                # Continue showing Load More if we got results on this page
-                self._has_more = len(results) > 0
+                self._has_more = len(results) >= 8
             else:
-                # No results on this page means we've reached the end
                 self._has_more = False
         self._page = page
         self._show(self._results)
@@ -419,11 +415,17 @@ class AutoSuggest:
                      bg: str, idx: int):
         try:
             from PIL import Image, ImageTk
+            import urllib.request as _ur
             import session as _sess
-            resp = _sess.request("GET", url,
-                                 headers={"Referer": "https://animepahe.pw"})
-            data = resp.content
-            if not data:
+            agent = _sess._solved_ua or _sess.UA
+            req = _ur.Request(url, headers={
+                "User-Agent": agent,
+                "Referer": "https://animepahe.pw/",
+                "Accept": "image/webp,image/apng,image/*,*/*;q=0.8",
+            })
+            with _ur.urlopen(req, timeout=12) as resp:
+                data = resp.read()
+            if not data or len(data) < 200:
                 return
             img   = Image.open(io.BytesIO(data))
             img   = img.resize((_POSTER_W, _POSTER_H), Image.LANCZOS)

@@ -81,8 +81,11 @@ def _save_cache():
             "ua": _solved_ua
         }
         _CACHE_FILE.write_text(json.dumps(data), encoding="utf-8")
-    except Exception:
-        pass
+    except Exception as _e:
+        if log_callback:
+            log_callback(f"[WARN] Cookie cache save failed: {_e}")
+        else:
+            print(f"[WARN] Cookie cache save failed: {_e}")
 
 _load_cache()
 
@@ -166,9 +169,9 @@ def _cookie_str_for(url: str) -> str:
     from urllib.parse import urlparse
     host = urlparse(url).hostname or ""
     frag = None
-    for f in ("animepahe", "pahe.win", "kwik"):
+    for f in ("animepahe", "kwik", "pahe.win"):
         if f in host:
-            frag = f
+            frag = "kwik" if f == "pahe.win" else f
             break
     cookies = {"__ddg2_": ""}
     if frag:
@@ -187,10 +190,10 @@ _cookie_str_for = _cookie_str_for
 def _cache_key(url: str) -> str:
     from urllib.parse import urlparse
     host = urlparse(url).hostname or url
-    if "animepahe" in host or "pahe.win" in host:
-        return "animepahe"
-    if "kwik" in host:
+    if "kwik" in host or "pahe.win" in host:
         return "kwik"
+    if "animepahe" in host:
+        return "animepahe"
     return host
 
 def _get_cached(url: str) -> dict:
@@ -219,8 +222,6 @@ def _build_cookie_str(url: str) -> str:
             k, _, v = part.partition("=")
             merged[k.strip()] = v.strip()
     cached = _get_cached(url)
-    if log_callback and cached:
-        log(f"DEBUG: Cached cookies for {url}: {list(cached.keys())}")
     for k, v in cached.items():
         if v:
             merged[k] = v
@@ -259,6 +260,9 @@ _tls_sessions: dict = {}  # cache per hostname
 def _is_cf_protected(url: str) -> bool:
     from urllib.parse import urlparse
     host = urlparse(url).hostname or ""
+    # i.animepahe.pw is a CDN image server — not CF-protected, skip tls-client
+    if host.startswith("i."):
+        return False
     return "animepahe" in host or "pahe.win" in host or "kwik" in host
 
 def _tls_request(url: str, method: str = "GET", headers: dict = None,
@@ -275,17 +279,24 @@ def _tls_request(url: str, method: str = "GET", headers: dict = None,
     cached = _get_cached(url)
     _is_api = "/api?" in url or "/api/" in url
 
+    # Determine if this is a cross-site navigation (e.g. animepahe → kwik)
+    _caller_referer = (headers or {}).get("Referer", "") or (headers or {}).get("referer", "")
+    from urllib.parse import urlparse as _up2
+    _ref_host = _up2(_caller_referer).hostname or ""
+    _cross_site = bool(_caller_referer) and _ref_host != host
+
     req_headers = {
         "User-Agent": agent,
         "Accept": "application/json, text/javascript, */*; q=0.01" if _is_api else "text/html,application/xhtml+xml,*/*;q=0.9",
         "Accept-Language": "en-US,en;q=0.9",
         "Accept-Encoding": "gzip, deflate, br",
-        "Referer": f"https://{host}/",
-        "Origin": f"https://{host}",
+        "Referer": _caller_referer if _cross_site else f"https://{host}/",
         "Sec-Fetch-Dest": "empty" if _is_api else "document",
         "Sec-Fetch-Mode": "cors" if _is_api else "navigate",
-        "Sec-Fetch-Site": "same-origin",
+        "Sec-Fetch-Site": "cross-site" if _cross_site else "same-origin",
     }
+    if not _cross_site:
+        req_headers["Origin"] = f"https://{host}"
     if _is_api:
         req_headers["X-Requested-With"] = "XMLHttpRequest"
     if headers:
@@ -327,10 +338,6 @@ def solve_cf_once(url="https://animepahe.pw", log_fn=None, force=False, log=None
     existing = _get_cached(url)
     if existing.get("cf_clearance"):
         if not force or (time.time() - _cookie_ts.get(key, 0)) < 30:
-            if force:
-                _log("Cache was recently updated by another thread, skipping force solve.")
-            else:
-                _log("Using cached CF cookies (still valid)")
             return True
     
     with _fs_lock:
@@ -338,10 +345,6 @@ def solve_cf_once(url="https://animepahe.pw", log_fn=None, force=False, log=None
         existing = _get_cached(url)
         if existing.get("cf_clearance"):
             if not force or (time.time() - _cookie_ts.get(key, 0)) < 30:
-                if force:
-                    _log("Cache was recently updated by another thread (after lock), skipping force solve.")
-                else:
-                    _log("Using cached CF cookies (still valid)")
                 return True
 
         _log(f"Asking FlareSolverr to solve Cloudflare for {url} (this takes ~60-90s)…")
@@ -355,9 +358,6 @@ def solve_cf_once(url="https://animepahe.pw", log_fn=None, force=False, log=None
             if cookies:
                 _set_cached(url, cookies)
                 _log(f"CF solved! Got {len(cookies)} cookies: {list(cookies.keys())}")
-                # Debug: verify cache was set
-                cached_after = _get_cached(url)
-                _log(f"DEBUG: Cache after solve for {_cache_key(url)}: {list(cached_after.keys())}")
                 return True
             else:
                 _log("FlareSolverr did not return cookies.")
@@ -372,9 +372,6 @@ def _curl(url: str, method: str = "GET", headers: dict = None,
           data: bytes = None, allow_redirects: bool = True) -> "CurlResponse":
     cookie_str = _build_cookie_str(url)
     agent = _solved_ua or UA
-    # Debug: log cookies being sent for API requests
-    if "api" in url and log_callback:
-        log(f"DEBUG: Sending request to {url} with cookies: {cookie_str[:100]}...")
 
     # Use temp files to separate headers from body cleanly (avoids chunked-body corruption)
     import tempfile, os as _os
@@ -479,13 +476,17 @@ def request(
                 return resp
             log(f"tls-client got 403 on {url}, re-solving CF...")
         except Exception as e:
-            log(f"tls-client failed: {e}, falling back")
+            pass  # silent fallback to curl
 
         # 403 with tls-client means cookies expired — re-solve then retry
         if HAS_FLARESOLVERR and flaresolverr_running():
             import urllib.parse as _up
             _p = _up.urlparse(url)
-            solve_url = f"{_p.scheme}://{_p.netloc}/f/invalid" if "kwik" in (_p.hostname or "") else f"{_p.scheme}://{_p.netloc}"
+            _host = _p.hostname or ""
+            if "kwik" in _host or "pahe.win" in _host:
+                solve_url = "https://kwik.cx/f/invalid"
+            else:
+                solve_url = "https://animepahe.pw"
             if solve_cf_once(url=solve_url, log_fn=log, force=True):
                 try:
                     resp = _tls_request(url, method, headers, data, allow_redirects)
@@ -507,7 +508,13 @@ def request(
         log(f"CF 403 on {url}, solving via FlareSolverr...")
         import urllib.parse as _up
         _p = _up.urlparse(url)
-        solve_url = f"{_p.scheme}://{_p.netloc}/f/invalid" if "kwik" in (_p.hostname or "") else f"{_p.scheme}://{_p.netloc}"
+        _host = _p.hostname or ""
+        if "kwik" in _host or "pahe.win" in _host:
+            solve_url = "https://kwik.cx/f/invalid"
+        elif "animepahe" in _host:
+            solve_url = "https://animepahe.pw"
+        else:
+            solve_url = f"{_p.scheme}://{_p.netloc}"
         if solve_cf_once(url=solve_url, log_fn=log, force=True):
             if HAS_TLS_CLIENT:
                 try:
