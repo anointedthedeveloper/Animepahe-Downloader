@@ -50,6 +50,7 @@ class App(tk.Tk):
         # ── shared state ──────────────────────────────────────────────────────
         self._stop       = threading.Event()
         self._stop_fetch = threading.Event()
+        self._cf_ready   = threading.Event()  # set when both CF solves complete
 
         self.bypass_method      = "flaresolverr"
         self.browser_type       = "chrome"
@@ -692,6 +693,8 @@ class App(tk.Tk):
                                 log_fn=self._log_info)
         except Exception as e:
             self._log_err(f"Pre-solve kwik failed: {e}")
+        self._cf_ready.set()
+        self._log_info("CF ready — downloads unlocked.")
 
     # ── logging ───────────────────────────────────────────────────────────────
 
@@ -816,6 +819,10 @@ class App(tk.Tk):
                 self.t["SUCCESS"]))
             self._log_ok(f"Title: {title}")
 
+            # Update series_title immediately even if blank — details fetch may fix it
+            if title:
+                self.series_title = title
+
             # Fire full-details fetch in background (genres, synopsis, studio, better poster)
             if is_series and series_id:
                 _sid = series_id
@@ -826,6 +833,8 @@ class App(tk.Tk):
                             sid, log=self._log_info, **{k: v for k, v in kw.items()
                                                         if k != "stop_flag"})
                         if details:
+                            if details.get("title"):
+                                self.series_title = details["title"]
                             self.after(0, lambda d=details:
                                        self._browse_page.show_anime_details(d))
                     except Exception as e:
@@ -996,7 +1005,14 @@ class App(tk.Tk):
         dp.set_file_progress(0, "")
         dp._clear_log()
 
-        threading.Thread(target=self._run_downloads, daemon=True).start()
+        if not self._cf_ready.is_set():
+            self._log_info("Waiting for Cloudflare solve to complete before downloading…")
+        threading.Thread(target=self._wait_cf_then_run, daemon=True).start()
+
+    def _wait_cf_then_run(self):
+        if not self._cf_ready.wait(timeout=300):
+            self._log_err("CF solve timed out after 5 min — attempting download anyway.")
+        self._run_downloads()
 
     # ── queue ─────────────────────────────────────────────────────────────────
 
@@ -1187,6 +1203,16 @@ class App(tk.Tk):
         cf_kw    = self._cf_kw()
         dp       = self._downloads_page
 
+        # Use title from browse page header if series_title is blank
+        title = self.series_title
+        if not title:
+            try:
+                title = self._browse_page._title_lbl.cget("text").strip()
+            except Exception:
+                pass
+        if not title or title in ("AnimePahe Downloader", ""):
+            title = "anime"
+
         target_res = 0
         if qual == "Min":    target_res = -1
         elif qual not in ("Max", ""): target_res = int(qual)
@@ -1194,9 +1220,7 @@ class App(tk.Tk):
         downloader.prevent_sleep()
         try:
             play_links  = [u for var, _, u in self.episode_vars if var.get()]
-            # While these workers are running, do not release sleep-prevention.
 
-            title       = self.series_title or "anime"
             total_count = len(play_links)
 
             if not play_links:

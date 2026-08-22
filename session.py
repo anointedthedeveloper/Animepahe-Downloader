@@ -49,7 +49,10 @@ except ImportError:
 
 # ── cookie cache ──────────────────────────────────────────────────────────────
 
-_CACHE_FILE = Path(__file__).parent / "cookies_cache.json"
+_CACHE_FILE = Path(
+    os.path.dirname(sys.executable) if getattr(sys, "frozen", False)
+    else os.path.dirname(os.path.abspath(__file__))
+) / "cookies_cache.json"
 _cookie_cache: dict    = {}   # "animepahe" / "kwik" → {name: value}
 _cookie_ts:    dict    = {}   # key → solved timestamp
 _COOKIE_TTL            = 7200  # 2 hours
@@ -73,7 +76,6 @@ def _load_cache():
             pass
 
 def _save_cache():
-    global _solved_ua
     try:
         data = {
             "cookies": _cookie_cache,
@@ -82,10 +84,7 @@ def _save_cache():
         }
         _CACHE_FILE.write_text(json.dumps(data), encoding="utf-8")
     except Exception as _e:
-        if log_callback:
-            log_callback(f"[WARN] Cookie cache save failed: {_e}")
-        else:
-            print(f"[WARN] Cookie cache save failed: {_e}")
+        print(f"[WARN] Cookie cache save failed: {_e}")
 
 _load_cache()
 
@@ -200,7 +199,12 @@ def _get_cached(url: str) -> dict:
     key = _cache_key(url)
     if key in _cookie_cache:
         if (time.time() - _cookie_ts.get(key, 0)) < _COOKIE_TTL:
-            return _cookie_cache[key]
+            cached = _cookie_cache[key]
+            # Reject obviously fake/test cache entries
+            cf = cached.get("cf_clearance", "")
+            if cf and len(cf) < 20:
+                return {}
+            return cached
     return {}
 
 def _set_cached(url: str, cookies: dict):
@@ -333,17 +337,21 @@ def solve_cf_once(url="https://animepahe.pw", log_fn=None, force=False, log=None
         return False
     
     key = _cache_key(url)
-    
+
+    def _looks_real(cf: str) -> bool:
+        """cf_clearance tokens are long URL-encoded strings, never short test values."""
+        return bool(cf) and len(cf) > 20
+
     # Check if we already have valid cookies (even with force, check first)
     existing = _get_cached(url)
-    if existing.get("cf_clearance"):
+    if _looks_real(existing.get("cf_clearance", "")):
         if not force or (time.time() - _cookie_ts.get(key, 0)) < 30:
             return True
-    
+
     with _fs_lock:
         # Double-check after acquiring lock
         existing = _get_cached(url)
-        if existing.get("cf_clearance"):
+        if _looks_real(existing.get("cf_clearance", "")):
             if not force or (time.time() - _cookie_ts.get(key, 0)) < 30:
                 return True
 
@@ -358,6 +366,7 @@ def solve_cf_once(url="https://animepahe.pw", log_fn=None, force=False, log=None
             if cookies:
                 _set_cached(url, cookies)
                 _log(f"CF solved! Got {len(cookies)} cookies: {list(cookies.keys())}")
+                _log(f"Cookie cache saved to: {_CACHE_FILE}")
                 return True
             else:
                 _log("FlareSolverr did not return cookies.")

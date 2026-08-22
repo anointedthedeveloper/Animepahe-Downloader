@@ -56,118 +56,191 @@ class _KwikResp:
         self.text = text
 
 
-def _curl_get(url: str, referer: str) -> _KwikResp:
-    """GET url via curl with kwik CF cookies. Bypasses tls-client fingerprint blocking."""
+def _build_cookie_jar(domains: list, extra: dict = None) -> str:
+    """
+    Write a Netscape cookie jar file containing cookies for all given domains.
+    extra = {"domain": {"name": "value"}} for cookies not in the cache (e.g. fresh session).
+    """
+    import tempfile, os
+    lines = ["# Netscape HTTP Cookie File"]
+    for domain_url in domains:
+        cookies = dict(_sess._get_cached(domain_url))
+        if not cookies:
+            continue
+        from urllib.parse import urlparse
+        host = urlparse(domain_url).hostname or domain_url
+        host = host.lstrip(".")
+        # Merge any extra cookies for this host
+        if extra:
+            for ehost, ecookies in extra.items():
+                if ehost in host or host in ehost:
+                    cookies.update(ecookies)
+        for name, value in cookies.items():
+            if value:
+                lines.append(f".{host}\tTRUE\t/\tTRUE\t2147483647\t{name}\t{value}")
+    fd, jar_path = tempfile.mkstemp(suffix=".jar")
+    os.close(fd)
+    with open(jar_path, "w") as f:
+        f.write("\n".join(lines))
+    return jar_path
+
+
+def _tls_get(url: str, referer: str) -> _KwikResp:
+    """GET via tls-client (Chrome TLS fingerprint).
+    For pahe.win URLs: does NOT follow redirect to kwik.cx (returns pahe.win body).
+    For kwik.cx URLs: uses kwik cookies directly."""
+    try:
+        import tls_client as _tls
+    except ImportError:
+        return _curl_get_fallback(url, referer)
+
+    agent = _sess._solved_ua or UA
+    from urllib.parse import urlparse
+    host = urlparse(url).hostname or ""
+    is_kwik = "kwik" in host
+    is_pahe = "pahe.win" in host or "animepahe" in host
+
+    cached = dict(_sess._get_cached("https://kwik.cx" if is_kwik else url))
+
+    s = _tls.Session(client_identifier="chrome_131", random_tls_extension_order=True)
+    s.cookies.update(cached)
+
+    headers = {
+        "User-Agent": agent,
+        "Accept": "text/html,application/xhtml+xml,*/*;q=0.9",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Referer": referer,
+        "Sec-Fetch-Dest": "document",
+        "Sec-Fetch-Mode": "navigate",
+        "Sec-Fetch-Site": "cross-site",
+    }
+    # Don't follow redirects across domains — handle kwik.cx separately
+    follow = not is_pahe
+    try:
+        r = s.get(url, headers=headers, allow_redirects=follow, timeout_seconds=30)
+        raw_hdrs = "\r\n".join(f"{k}: {v}" for k, v in r.headers.items())
+        body = r.text
+        _sess.log(f"[kwik] tls GET {url[:60]} => {r.status_code}, body={len(body)}")
+        return _KwikResp(r.status_code, raw_hdrs, body)
+    except Exception as e:
+        raise RuntimeError(f"tls-client GET failed: {e}")
+
+
+def _curl_get_fallback(url: str, referer: str) -> _KwikResp:
+    """curl fallback when tls-client is unavailable."""
     import os, tempfile
     _nw = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     hdr_fd, hdr_path = tempfile.mkstemp(suffix=".hdr")
     bod_fd, bod_path = tempfile.mkstemp(suffix=".body")
     os.close(hdr_fd); os.close(bod_fd)
+    jar_path = _build_cookie_jar([url, "https://kwik.cx"])
     try:
-        cookie_str = _sess._build_cookie_str(url)
-        # cf_clearance is tied to the exact UA FlareSolverr used — must match
         agent = _sess._solved_ua or UA
         cmd = [
             _CURL, "-s", "-S", "--compressed",
             "--max-time", "30", "--connect-timeout", "15",
             "-L", "--max-redirs", "5",
             "-A", agent,
+            "--cookie", jar_path,
             "-H", f"Referer: {referer}",
-            "-H", f"Cookie: {cookie_str}",
             "-H", "Accept: text/html,application/xhtml+xml,*/*;q=0.9",
             "-H", "Accept-Language: en-US,en;q=0.9",
-            "-H", "Sec-Fetch-Dest: document",
-            "-H", "Sec-Fetch-Mode: navigate",
-            "-H", "Sec-Fetch-Site: cross-site",
             "-D", hdr_path, "-o", bod_path, url,
         ]
         subprocess.run(cmd, capture_output=True, timeout=35, creationflags=_nw)
-        try:
-            raw_hdrs = open(hdr_path, "rb").read().decode("utf-8", errors="replace")
-        except Exception:
-            raw_hdrs = ""
-        try:
-            body = open(bod_path, "rb").read().decode("utf-8", errors="replace")
-        except Exception:
-            body = ""
+        raw_hdrs = open(hdr_path, "rb").read().decode("utf-8", errors="replace")
+        body = open(bod_path, "rb").read().decode("utf-8", errors="replace")
         status = 200
         for line in raw_hdrs.splitlines():
             m = re.match(r"HTTP/[\d.]+ (\d+)", line)
-            if m:
-                status = int(m.group(1))
+            if m: status = int(m.group(1))
         return _KwikResp(status, raw_hdrs, body)
-    except subprocess.TimeoutExpired:
-        raise RuntimeError(f"curl GET timed out for {url}")
-    except FileNotFoundError:
-        raise RuntimeError("curl not found")
     finally:
-        for p in (hdr_path, bod_path):
+        for p in (hdr_path, bod_path, jar_path):
             try: os.unlink(p)
             except: pass
 
 
-def _curl_post_no_redirect(url: str, token: str, referer: str, cookie: str) -> str:
-    """
-    POST _token=<token> to url, with redirects disabled.
-    Returns the Location header value on 302.
-    """
+# alias used internally
+_curl_get = _tls_get
+
+
+def _curl_post_no_redirect(url: str, token: str, referer: str, cookie: str = "", extra_cookies: dict = None) -> str:
+    try:
+        import tls_client as _tls
+    except ImportError:
+        return _curl_post_fallback(url, token, referer, extra_cookies)
+
+    agent = _sess._solved_ua or UA
+    cached_kwik = dict(_sess._get_cached("https://kwik.cx"))
+    if extra_cookies:
+        for ehost, ecookies in extra_cookies.items():
+            if "kwik" in ehost:
+                cached_kwik.update(ecookies)
+
+    s = _tls.Session(client_identifier="chrome_131", random_tls_extension_order=True)
+    s.cookies.update(cached_kwik)
+
+    headers = {
+        "User-Agent": agent,
+        "Referer": referer,
+        "Content-Type": "application/x-www-form-urlencoded",
+        "Accept": "*/*",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Origin": "https://kwik.cx",
+        "Sec-Fetch-Dest": "empty",
+        "Sec-Fetch-Mode": "cors",
+        "Sec-Fetch-Site": "same-origin",
+    }
+    try:
+        r = s.post(url, headers=headers, data=f"_token={token}",
+                   allow_redirects=False, timeout_seconds=30)
+        _sess.log(f"[kwik] tls POST {url[:60]} => {r.status_code}")
+        if r.status_code == 302:
+            loc = r.headers.get("location") or r.headers.get("Location", "")
+            if loc:
+                return loc.strip()
+        if r.status_code == 403:
+            raise RuntimeError("Cloudflare blocked kwik.cx (403). Try solving CF via Settings \u2192 Solve CF button.")
+        raise RuntimeError(f"Expected 302 from {url}, got {r.status_code}")
+    except RuntimeError:
+        raise
+    except Exception as e:
+        raise RuntimeError(f"tls POST failed: {e}")
+
+
+def _curl_post_fallback(url: str, token: str, referer: str, extra_cookies: dict = None) -> str:
     import os, tempfile
     _nw = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-
     fd, body_tmp = tempfile.mkstemp(suffix=".tmp")
     os.close(fd)
-
-    # cf_clearance is tied to the exact UA FlareSolverr used — must match
+    jar_path = _build_cookie_jar([url, "https://kwik.cx"], extra=extra_cookies)
     agent = _sess._solved_ua or UA
-
     cmd = [
-        _CURL, "-s", "-S",
-        "--max-time", "30",
-        "--connect-timeout", "20",
-        "-X", "POST",
-        "-A", agent,
+        _CURL, "-s", "-S", "--max-time", "30", "--connect-timeout", "20",
+        "-X", "POST", "-A", agent,
         "-H", f"Referer: {referer}",
-        "-H", f"Cookie: {cookie}",
+        "--cookie", jar_path,
         "-H", "Content-Type: application/x-www-form-urlencoded",
-        "-H", "Accept: */*",
-        "-H", "Accept-Language: en-US,en;q=0.9",
-        "-H", "Accept-Encoding: gzip, deflate",
-        "-H", "Connection: keep-alive",
         "--data-raw", f"_token={token}",
-        "--no-location",
-        "-D", "-",
-        "-o", body_tmp,
-        url,
+        "--no-location", "-D", "-", "-o", body_tmp, url,
     ]
-
     try:
-        result = subprocess.run(
-            cmd, capture_output=True, timeout=35,
-            creationflags=_nw)
-    except subprocess.TimeoutExpired:
-        raise RuntimeError(f"curl POST timed out for {url}")
-    except FileNotFoundError:
-        raise RuntimeError("curl not found")
+        result = subprocess.run(cmd, capture_output=True, timeout=35, creationflags=_nw)
     finally:
-        try:
-            os.unlink(body_tmp)
-        except Exception:
-            pass
-
+        for p in (body_tmp, jar_path):
+            try: os.unlink(p)
+            except: pass
     raw = result.stdout.decode("utf-8", errors="replace")
-
     status_m = re.search(r"HTTP/[\d.]+ (\d+)", raw)
-    status   = int(status_m.group(1)) if status_m else 0
-
+    status = int(status_m.group(1)) if status_m else 0
     if status == 302:
         loc_m = re.search(r"[Ll]ocation:\s*(https?://\S+)", raw)
         if loc_m:
             return loc_m.group(1).strip()
-
     if status == 403:
-        raise RuntimeError("Cloudflare blocked kwik.cx (403). Try solving CF via Settings → Solve CF button.")
-
-    raise RuntimeError(f"Expected 302 redirect from {url}, got {status}")
+        raise RuntimeError("Cloudflare blocked kwik.cx (403). Try solving CF via Settings \u2192 Solve CF button.")
+    raise RuntimeError(f"Expected 302 from {url}, got {status}")
 
 
 def _fetch_kwik_dlink(kwik_link: str, referer: str, retries: int = 5) -> str:
@@ -183,11 +256,14 @@ def _fetch_kwik_dlink(kwik_link: str, referer: str, retries: int = 5) -> str:
 
     text = resp.text.replace("\r\n", "").replace("\n", "").replace("\r", "")
 
-    # Extract kwik_session from response headers
+    # Extract kwik_session from response headers (Set-Cookie from kwik.cx)
     kwik_session = ""
-    m = re.search(r"kwik_session=([^;\s]*)", resp._raw_headers)
-    if m:
-        kwik_session = m.group(1)
+    for line in resp._raw_headers.splitlines():
+        if re.search(r'set-cookie', line, re.I) and 'kwik_session' in line:
+            m = re.search(r"kwik_session=([^;\s]+)", line)
+            if m:
+                kwik_session = m.group(1)
+                break
 
     params = _extract_params(text)
     if not params:
@@ -216,11 +292,8 @@ def _fetch_kwik_dlink(kwik_link: str, referer: str, retries: int = 5) -> str:
 
         post_url  = link_m.group(1)
         token_val = token_m.group(1)
-
-        cf_cookies  = _sess._build_cookie_str(post_url)
-        full_cookie = cf_cookies + (f"; kwik_session={kwik_session}" if kwik_session else "")
-
-        return _curl_post_no_redirect(post_url, token_val, kwik_link, full_cookie)
+        extra = {"kwik.cx": {"kwik_session": kwik_session}} if kwik_session else None
+        return _curl_post_no_redirect(post_url, token_val, kwik_link, extra_cookies=extra)
 
     except RuntimeError:
         raise
@@ -229,20 +302,20 @@ def _fetch_kwik_dlink(kwik_link: str, referer: str, retries: int = 5) -> str:
 
 
 def extract_kwik_link(pahe_win_url: str) -> dict:
-    # _curl_get follows the pahe.win redirect to kwik.cx with kwik CF cookies.
-    # We reuse that single response to extract the token and POST URL,
-    # avoiding a second GET to kwik which triggers anti-bot 403.
     resp = _curl_get(pahe_win_url, referer="https://animepahe.pw/")
     if resp.status_code == 403:
         raise RuntimeError("Cloudflare blocked kwik.cx (403). Try solving CF via Settings → Solve CF button.")
     if resp.status_code != 200:
         raise RuntimeError(f"GET {pahe_win_url} → {resp.status_code}")
 
-    # Extract kwik_session set by the redirect chain
+    # Extract kwik_session set by the redirect chain (Set-Cookie from kwik.cx)
     kwik_session = ""
-    m = re.search(r"kwik_session=([^;\s]*)", resp._raw_headers)
-    if m:
-        kwik_session = m.group(1)
+    for line in resp._raw_headers.splitlines():
+        if re.search(r'set-cookie', line, re.I) and 'kwik_session' in line:
+            m = re.search(r"kwik_session=([^;\s]+)", line)
+            if m:
+                kwik_session = m.group(1)
+                break
 
     text = resp.text.replace("\r\n", "").replace("\n", "").replace("\r", "")
 
@@ -261,12 +334,11 @@ def extract_kwik_link(pahe_win_url: str) -> dict:
             if link_m and token_m:
                 post_url = link_m.group(1)
                 token_val = token_m.group(1)
-                # Find the final kwik URL from the redirect chain for referer
                 kwik_referer = re.search(r"https?://kwik\.[^\s]+", resp._raw_headers)
                 referer = kwik_referer.group(0).split()[0] if kwik_referer else pahe_win_url
-                cf_cookies = _sess._build_cookie_str(post_url)
-                full_cookie = cf_cookies + (f"; kwik_session={kwik_session}" if kwik_session else "")
-                direct = _curl_post_no_redirect(post_url, token_val, referer, full_cookie)
+                # Pass fresh kwik_session from GET response into the POST jar
+                extra = {"kwik.cx": {"kwik_session": kwik_session}} if kwik_session else None
+                direct = _curl_post_no_redirect(post_url, token_val, referer, extra_cookies=extra)
                 return {"directLink": direct, "referer": post_url}
         except RuntimeError:
             raise
